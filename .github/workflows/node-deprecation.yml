@@ -1,0 +1,57 @@
+# Reusable guard: fail if any workflow in the CALLER repo uses an action
+# whose runtime is a deprecated Node.js version. Resolves each action's
+# action.yml at its pinned ref via the GitHub API and reads `runs.using`,
+# so no per-action deny-list is needed. See README.md.
+name: node-deprecation
+
+on:
+  workflow_call: {}
+  # Self-test when this repo itself changes.
+  push:
+    paths: [".github/workflows/**"]
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Scan workflow actions for deprecated Node runtimes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPRECATED: "node12 node16 node20"
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          specs=$(grep -rhoE '^\s*-?\s*uses:\s*\S+' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null \
+                  | sed -E 's/.*uses:\s*//' | sed -E 's/["'"'"']//g' | sort -u)
+          [ -z "$specs" ] && { echo "No actions used — OK."; exit 0; }
+          fail=0
+          for spec in $specs; do
+            case "$spec" in
+              ./*|docker://*) echo "  skip   $spec (local/docker)"; continue ;;
+            esac
+            ref="${spec##*@}"; path="${spec%@*}"
+            owner_repo=$(echo "$path" | cut -d/ -f1,2)
+            sub=$(echo "$path" | cut -d/ -f3-)
+            [ "$sub" = "$owner_repo" ] && sub=""
+            using=""
+            for f in action.yml action.yaml; do
+              p="${sub:+$sub/}$f"
+              using=$(gh api "repos/$owner_repo/contents/$p?ref=$ref" -q .content 2>/dev/null \
+                      | base64 -d 2>/dev/null \
+                      | grep -m1 -E '^\s*using:' | sed 's/.*using:[[:space:]]*//' | tr -d "'\"" || true)
+              [ -n "$using" ] && break
+            done
+            if [ -z "$using" ]; then
+              echo "  ?      $spec (could not resolve runtime — check manually)"
+              continue
+            fi
+            if echo " $DEPRECATED " | grep -q " $using "; then
+              echo "::error::$spec runs on deprecated $using — bump to a current major."
+              fail=1
+            else
+              echo "  ok     $spec ($using)"
+            fi
+          done
+          exit "$fail"
