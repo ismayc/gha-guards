@@ -25,8 +25,17 @@ jobs:
           shopt -s nullglob
           specs=$(grep -rhoE '^\s*-?\s*uses:\s*\S+' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null \
                   | sed -E 's/.*uses:\s*//' | sed -E 's/["'"'"']//g' | sort -u)
-          [ -z "$specs" ] && { echo "No actions used — OK."; exit 0; }
+          # A repo that calls this guard is expected to HAVE workflows. Exiting 0
+          # because the glob matched nothing is a vacuous pass, not a clean one.
+          wf_count=$(ls -1 .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | wc -l | tr -d ' ')
+          if [ "$wf_count" -eq 0 ]; then
+            echo "::error::No workflow files found under .github/workflows/ — nothing was scanned."
+            echo "If that is intentional, remove this guard rather than letting it report success."
+            exit 1
+          fi
+          [ -z "$specs" ] && { echo "No actions used across $wf_count workflow file(s) — OK."; exit 0; }
           fail=0
+          checked=0
           for spec in $specs; do
             case "$spec" in
               ./*|docker://*) echo "  skip   $spec (local/docker)"; continue ;;
@@ -40,7 +49,8 @@ jobs:
               p="${sub:+$sub/}$f"
               using=$(gh api "repos/$owner_repo/contents/$p?ref=$ref" -q .content 2>/dev/null \
                       | base64 -d 2>/dev/null \
-                      | grep -m1 -E '^\s*using:' | sed 's/.*using:[[:space:]]*//' | tr -d "'\"" || true)
+                      | grep -m1 -E '^\s*using:' | sed 's/.*using:[[:space:]]*//' \
+                      | tr -d "'\"\r" | sed -E 's/[[:space:]]+$//' || true)
               [ -n "$using" ] && break
             done
             if [ -z "$using" ]; then
@@ -53,5 +63,7 @@ jobs:
             else
               echo "  ok     $spec ($using)"
             fi
+            checked=$((checked + 1))
           done
+          echo "Scanned $wf_count workflow file(s); resolved the runtime for $checked action(s)."
           exit "$fail"
